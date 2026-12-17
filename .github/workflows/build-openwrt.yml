@@ -3,6 +3,53 @@ name: Build OpenWrt for RK3576 Custom Board
 on:
   repository_dispatch:
   workflow_dispatch:
+    # 选项名就是 LuCI 包名。增加插件时复制一个区块，修改包名、说明和默认值。
+    inputs:
+      plugin_list:
+        description: 'plugin_list（完整插件清单）：粘贴选择页的 only:…，将覆盖下方快捷勾选。留空则使用快捷勾选。'
+        type: string
+        required: false
+        default: ''
+      luci-theme-argon:
+        description: 'Argon 管理界面主题'
+        type: boolean
+        default: true
+      luci-app-autoreboot:
+        description: '定时重启'
+        type: boolean
+        default: true
+      luci-app-upnp:
+        description: 'UPnP 自动端口映射'
+        type: boolean
+        default: true
+      luci-app-ttyd:
+        description: 'TTYD 网页终端'
+        type: boolean
+        default: true
+      luci-app-wol:
+        description: 'WOL 网络唤醒'
+        type: boolean
+        default: true
+      luci-app-ddns:
+        description: 'DDNS 动态域名'
+        type: boolean
+        default: true
+      luci-app-samba4:
+        description: 'Samba 4 文件共享'
+        type: boolean
+        default: false
+      luci-app-dockerman:
+        description: 'Docker 管理（含 Docker 引擎，固件较大）'
+        type: boolean
+        default: false
+      luci-app-p910nd:
+        description: 'P910nd 打印机共享'
+        type: boolean
+        default: false
+      luci-app-adblock:
+        description: 'Adblock 广告过滤'
+        type: boolean
+        default: false
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -62,11 +109,75 @@ jobs:
         cd openwrt
         ./$DIY_P1_SH
 
-    - name: Download DL Package
-      id: package
+    - name: Apply LuCI choices and check defconfig
+      env:
+        BUILD_INPUTS: ${{ toJSON(inputs) }}
       run: |
         cd openwrt
-        make defconfig
+        python3 - <<'PY'
+        import json, os, re, subprocess
+        from pathlib import Path
+
+        config = Path(".config")
+        choices = {}
+        full = False
+        pattern = r"luci-(?:app|theme)-[A-Za-z0-9_.+-]+"
+        # repository_dispatch 没有手动表单，继续使用原仓库的 .config。
+        if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            inputs = json.loads(os.environ["BUILD_INPUTS"])
+            selection = inputs.get("plugin_list", "").strip()
+            full = bool(selection)
+            if full and not selection.startswith("only:"):
+                raise SystemExit("完整清单必须以 only: 开头，请从插件选择页重新复制")
+            subprocess.run(["make", "prepare-tmpinfo"], check=True)
+            packages = Path("tmp/.packageinfo").read_text(errors="replace")
+            available = set(re.findall(rf"^Package: ({pattern})$", packages, re.M))
+            if not available:
+                raise SystemExit("未能读取 LuCI 包索引，请检查 feeds 安装日志")
+            Path("plugins.json").write_text(json.dumps(sorted(available), indent=2))
+            if full:
+                wanted = set(selection[5:].replace(",", " ").split())
+                missing = wanted - available
+                if missing:
+                    raise SystemExit("当前 LEDE 索引没有以下包，请更新选择页或导入 plugins.json："
+                                     + ", ".join(sorted(missing)))
+                choices = {"CONFIG_PACKAGE_" + name: name in wanted for name in sorted(available)}
+            for name, value in inputs.items():
+                if not full and re.fullmatch(pattern, name):
+                    if not isinstance(value, bool):
+                        raise SystemExit(f"{name} 必须是 boolean 输入")
+                    choices["CONFIG_PACKAGE_" + name] = value
+            if not choices:
+                raise SystemExit("未收到 LuCI 插件选项")
+            lines = config.read_text().splitlines()
+            def key(line):
+                return line.strip().removeprefix("# ").split("=")[0].split(" ")[0]
+            lines = [line for line in lines if key(line) not in choices]
+            for symbol, enabled in choices.items():
+                lines.append(f"{symbol}=y" if enabled else f"# {symbol} is not set")
+            config.write_text("\n".join(lines) + "\n")
+
+        subprocess.run(["make", "defconfig"], check=True)
+        if choices:
+            actual = set(config.read_text().splitlines())
+            errors = []
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                print("### LuCI 插件选择：" + ("完整清单" if full else "快捷勾选"), file=summary)
+                print("\n| 软件包 | 选择 | defconfig 结果 |\n|---|---|---|", file=summary)
+                for symbol, enabled in choices.items():
+                    name = symbol.removeprefix("CONFIG_PACKAGE_")
+                    state = "内置" if symbol + "=y" in actual else "未内置"
+                    expected = "内置" if enabled else "未内置"
+                    if full and not enabled and state == "未内置":
+                        continue
+                    if full and not enabled:
+                        state = "系统或依赖自动内置"
+                    print(f"| `{name}` | {expected} | {state} |", file=summary)
+                    if state != expected and (enabled or not full):
+                        errors.append(f"{name}：要求{expected}，实际{state}")
+            if errors:
+                raise SystemExit("请检查 feeds 和依赖关系：\n" + "\n".join(errors))
+        PY
         grep -qx 'CONFIG_TARGET_rockchip=y' .config
         grep -qx 'CONFIG_TARGET_rockchip_armv8=y' .config
         grep -qx 'CONFIG_TARGET_rockchip_armv8_DEVICE_rockchip_rk3576-custom-router=y' .config
@@ -90,6 +201,19 @@ jobs:
                              + ", ".join(missing))
         print("Required wireless / Bluetooth / diagnostic packages: PASS")
         PY
+
+    - name: Export actual LuCI package index
+      if: always() && github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: RK3576-LuCI-index
+        path: openwrt/plugins.json
+        if-no-files-found: ignore
+
+    - name: Download DL Package
+      id: package
+      run: |
+        cd openwrt
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
