@@ -182,10 +182,11 @@ jobs:
         grep -qx 'CONFIG_TARGET_rockchip_armv8=y' .config
         grep -qx 'CONFIG_TARGET_rockchip_armv8_DEVICE_rockchip_rk3576-custom-router=y' .config
         grep -qx 'CONFIG_PACKAGE_u-boot-generic-rk3576=y' .config
-        # Fail early if defconfig drops required wireless or diagnostic packages.
+        # Fail early if defconfig drops a required board package.
         python3 - <<'PY'
         from pathlib import Path
         required = """
+        kmod-hwmon-gpiofan
         kmod-aic8800-sdio aic8800-sdio-firmware kmod-bluetooth
         bluez-daemon bluez-utils bluez-utils-extra bluez-utils-btmon
         iw iwinfo wireless-regdb wpad-basic-wolfssl
@@ -199,7 +200,7 @@ jobs:
         if missing:
             raise SystemExit("Required built-in packages lost after defconfig: "
                              + ", ".join(missing))
-        print("Required wireless / Bluetooth / diagnostic packages: PASS")
+        print("Required fan / wireless / Bluetooth / diagnostic packages: PASS")
         PY
 
     - name: Export actual LuCI package index
